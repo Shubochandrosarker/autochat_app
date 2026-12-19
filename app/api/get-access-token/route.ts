@@ -5,7 +5,7 @@
 import { NextResponse } from "next/server";
 
 import { stopLiveAvatarSession } from "@/lib/liveavatar-session";
-import { billingRequest } from "../billing/utils";
+import { BILLING_UNAVAILABLE, billingErrorResponse, billingRequest } from "../billing/utils";
 
 const API_BASE = (
   process.env.LIVEAVATAR_API_BASE ?? "https://api.liveavatar.com"
@@ -24,21 +24,7 @@ type RequestBody = {
   clientSessionId?: string;
 };
 
-function safeErrorMessage(data: Record<string, unknown>, fallback: string) {
-  return typeof data.message === "string" && data.message
-    ? data.message
-    : fallback;
-}
-
 export async function POST(request: Request) {
-  const apiKey = process.env.LIVEAVATAR_API_KEY?.trim();
-  if (!apiKey) {
-    return NextResponse.json(
-      { error: "LiveAvatar API key is not configured." },
-      { status: 500 },
-    );
-  }
-
   let body: RequestBody = {};
   let providerSessionIdForCleanup: string | null = null;
 
@@ -61,24 +47,35 @@ export async function POST(request: Request) {
     endpoint: "/verify_token",
     payload: { token: purchaseToken },
   });
-  if (
-    !entitlement.ok ||
-    entitlement.data.success !== true ||
-    entitlement.data.valid !== true ||
-    entitlement.data.expired === true
-  ) {
+  if (!entitlement.ok) return billingErrorResponse(entitlement);
+
+  const remaining = entitlement.data.remaining_seconds;
+  if (entitlement.data.expired === true || remaining === 0) {
     return NextResponse.json(
-      {
-        error:
-          entitlement.error ??
-          "Invalid purchase token. Please open the avatar from your purchase link.",
-      },
-      { status: entitlement.status === 500 ? 500 : 403 },
+      { code: "expired_token", error: "You have no avatar time remaining. Purchase more time to continue." },
+      { status: 409 },
+    );
+  }
+  if (entitlement.data.valid !== true || typeof remaining !== "number" ||
+      !Number.isSafeInteger(remaining) || remaining < 1) {
+    return NextResponse.json(
+      { code: "billing_unavailable", error: BILLING_UNAVAILABLE },
+      { status: 503 },
+    );
+  }
+
+  const apiKey = process.env.LIVEAVATAR_API_KEY?.trim();
+  if (!apiKey) {
+    console.warn("LiveAvatar API key is not configured");
+    return NextResponse.json(
+      { error: "Avatars are temporarily unavailable. Please try again shortly." },
+      { status: 503 },
     );
   }
 
   const configuredAvatar = process.env.LIVEAVATAR_AVATAR_ID?.trim();
-  const avatarId = (body.avatarId?.trim() || configuredAvatar || DEFAULT_AVATARS[0]);
+  const requestedAvatar = typeof body.avatarId === "string" ? body.avatarId.trim() : "";
+  const avatarId = requestedAvatar || configuredAvatar || DEFAULT_AVATARS[0];
   const allowedAvatarIds = new Set(
     [configuredAvatar, ...DEFAULT_AVATARS].filter(Boolean),
   );
@@ -86,17 +83,14 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Unsupported avatar selection." }, { status: 400 });
   }
 
+  const requestedDuration = body.maxSessionDuration;
+  const duration = typeof requestedDuration === "number" && Number.isSafeInteger(requestedDuration)
+    && requestedDuration > 0 ? requestedDuration : 300;
   const payload: Record<string, unknown> = {
     mode: "FULL",
     avatar_id: avatarId,
-    max_session_duration:
-      typeof body.maxSessionDuration === "number" &&
-      body.maxSessionDuration > 0 &&
-      body.maxSessionDuration <= 300
-        ? Math.floor(body.maxSessionDuration)
-        : 300,
+    max_session_duration: Math.min(duration, remaining, 300),
   };
-  if (body.contextId?.trim()) payload.context_id = body.contextId.trim();
 
   try {
     const avatarResponse = await fetch(`${API_BASE}/v1/avatars/${avatarId}`, {
@@ -105,7 +99,9 @@ export async function POST(request: Request) {
     });
     const avatarRaw = await avatarResponse.text();
     let avatarData: {
-      data?: { default_voice_agent_id?: string | null } | null;
+      data?: {
+        default_voice?: { id?: string | null } | null;
+      } | null;
     } = {};
     try {
       avatarData = JSON.parse(avatarRaw);
@@ -120,14 +116,21 @@ export async function POST(request: Request) {
       );
     }
 
-    const agentId = avatarData.data?.default_voice_agent_id;
-    if (!agentId) {
-      return NextResponse.json(
-        { error: "The selected avatar has no default voice agent configured." },
-        { status: 502 },
-      );
-    }
-    payload.voice_agent = { id: agentId };
+    // LiveAvatar's current FULL-mode contract uses `avatar_persona`. The
+    // former `voice_agent` field was removed from the public API and causes a
+    // validation failure even when the avatar itself is valid.
+    const persona: Record<string, string> = {};
+    const voiceId = avatarData.data?.default_voice?.id?.trim();
+    if (voiceId) persona.voice_id = voiceId;
+    const contextId =
+      (typeof body.contextId === "string" ? body.contextId.trim() : "") ||
+      process.env.LIVEAVATAR_CONTEXT_ID?.trim() ||
+      "";
+    if (contextId) persona.context_id = contextId;
+    const language = typeof body.language === "string" ? body.language.trim() : "";
+    if (language) persona.language = language;
+    payload.avatar_persona = persona;
+    payload.interactivity_type = "CONVERSATIONAL";
 
     const tokenResponse = await fetch(`${API_BASE}/v1/sessions/token`, {
       method: "POST",
@@ -141,7 +144,6 @@ export async function POST(request: Request) {
     const raw = await tokenResponse.text();
     let tokenData: {
       data?: { session_id?: string; session_token?: string };
-      message?: string;
     } = {};
     try {
       tokenData = JSON.parse(raw);
@@ -153,13 +155,12 @@ export async function POST(request: Request) {
     const providerSessionToken = tokenData.data?.session_token?.trim();
     providerSessionIdForCleanup = providerSessionId ?? null;
     if (!tokenResponse.ok || !providerSessionId || !providerSessionToken) {
+      if (providerSessionId) {
+        await stopLiveAvatarSession(providerSessionId, "SERVER_ERROR");
+      }
+      console.warn("LiveAvatar session token request failed", { status: tokenResponse.status });
       return NextResponse.json(
-        {
-          error: safeErrorMessage(
-            tokenData as Record<string, unknown>,
-            `LiveAvatar rejected the session request (HTTP ${tokenResponse.status}).`,
-          ),
-        },
+        { error: "The avatar service could not start a session. Please try again shortly." },
         { status: 502 },
       );
     }
@@ -184,9 +185,10 @@ export async function POST(request: Request) {
       if (providerSessionId) {
         await stopLiveAvatarSession(providerSessionId, "SERVER_ERROR");
       }
+      if (!billingSession.ok) return billingErrorResponse(billingSession);
       return NextResponse.json(
-        { error: billingSession.error ?? "Could not start the billing session." },
-        { status: billingSession.status === 409 ? 409 : 502 },
+        { code: "billing_unavailable", error: BILLING_UNAVAILABLE },
+        { status: 503 },
       );
     }
 
@@ -210,3 +212,4 @@ export async function POST(request: Request) {
     );
   }
 }
+

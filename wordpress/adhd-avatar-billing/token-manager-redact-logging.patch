@@ -1,0 +1,17 @@
+--- a/adhd-token-manager.php
++++ b/adhd-token-manager.php
+@@ -79,3 +79,3 @@
+     } else {
+-        error_log( "ADHD: Successfully generated token for user ID $user_id: $token" );
++        error_log( "ADHD: Generated avatar access for user ID $user_id" );
+     }
+@@ -142,3 +142,3 @@
+         );
+-        $order->add_order_note( "ADHD Token Manager: Generated new token and added 30 minutes. Token: $token" );
++        $order->add_order_note( "ADHD Token Manager: Generated avatar access and added 30 minutes." );
+         error_log( "ADHD: Created new token for user $user_id with 30 minutes" );
+@@ -151,3 +151,3 @@
+         );
+-        $order->add_order_note( "ADHD Token Manager: Added 30 minutes to existing token. New total: $new_minutes minutes. Token: {$token_data->token}" );
++        $order->add_order_note( "ADHD Token Manager: Added 30 minutes to existing token. New total: $new_minutes minutes." );
+         error_log( "ADHD: Added 30 minutes for user $user_id. New total: $new_minutes" );

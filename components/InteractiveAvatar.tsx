@@ -276,6 +276,7 @@ function InteractiveAvatar() {
   const [billingMessage, setBillingMessage] = useState<string | null>(null);
   const [clientToken, setClientToken] = useState<string | null>(null);
   const [tokenError, setTokenError] = useState<string | null>(null);
+  const [tokenErrorHeading, setTokenErrorHeading] = useState("Access Required");
   const [minutesRemaining, setMinutesRemaining] = useState<number | null>(null);
   const [secondsRemaining, setSecondsRemaining] = useState<number | null>(null);
   const [totalAllocatedMinutes, setTotalAllocatedMinutes] = useState<number | null>(null);
@@ -293,7 +294,6 @@ function InteractiveAvatar() {
   const sessionWasActiveRef = useRef(false);
   const providerDisconnectRef = useRef(false);
   const pageTeardownRequestedRef = useRef(false);
-  const providerSessionIdRef = useRef<string | null>(null);
   const intentionalStopRef = useRef(false);
   const billingSessionConnectedRef = useRef(false);
   const queryToken = searchParams?.get("token") ?? null;
@@ -353,7 +353,11 @@ function InteractiveAvatar() {
       } catch {
         // Keep the provider response out of the browser console.
       }
-      throw new Error(message);
+      setTokenErrorHeading(
+        response.status >= 500 ? "Avatar Temporarily Unavailable" : "Access Required",
+      );
+      setTokenError(message);
+      return null;
     }
 
     const billingSessionId = response.headers.get("X-ADHD-Billing-Session-Id");
@@ -362,7 +366,6 @@ function InteractiveAvatar() {
     if (!billingSessionId || !providerSessionId || !responseText.trim()) {
       throw new Error("The billing session could not be started.");
     }
-    providerSessionIdRef.current = providerSessionId;
     billingSessionIdRef.current = billingSessionId;
     return responseText.trim();
   }
@@ -387,7 +390,6 @@ function InteractiveAvatar() {
       body: JSON.stringify({
         token: activeToken,
         session_id: sessionId,
-        provider_session_id: providerSessionIdRef.current,
       }),
       keepalive: true,
     })
@@ -395,31 +397,11 @@ function InteractiveAvatar() {
       .catch(() => undefined)
       .finally(() => {
         billingSessionIdRef.current = null;
-        providerSessionIdRef.current = null;
         billingEndPromiseRef.current = null;
       });
 
     billingEndPromiseRef.current = request;
     return request;
-  }, [clientToken, queryToken]);
-
-  const expireBillingToken = useCallback(async () => {
-    const activeToken = tokenRef.current ?? clientToken ?? queryToken;
-    if (!activeToken) {
-      return;
-    }
-
-    try {
-      await fetch("/api/billing/expire", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ token: activeToken }),
-      });
-    } catch (error) {
-      console.error("Failed to expire billing token:", error);
-    }
   }, [clientToken, queryToken]);
 
   const handleTimeExpired = useCallback(async () => {
@@ -431,20 +413,14 @@ function InteractiveAvatar() {
     sessionWasActiveRef.current = false;
     setSessionWasActive(false);
     setTimeExpired(true);
-    // Don't set billingMessage - we'll show a single consolidated notification
     stopMinutesPolling();
-    try {
-      await expireBillingToken();
-    } catch (error) {
-      console.error("Failed to expire token after timeout:", error);
-    }
     await endBillingSession();
     try {
       await stopAvatar();
     } catch (error) {
       console.error("Failed to stop avatar after timeout:", error);
     }
-  }, [endBillingSession, expireBillingToken, stopAvatar, stopMinutesPolling]);
+  }, [endBillingSession, stopAvatar, stopMinutesPolling]);
 
   const parseMinutesValue = (data: any) => {
     // New format: remaining_minutes
@@ -486,10 +462,21 @@ function InteractiveAvatar() {
         remaining_minutes?: number;
       };
 
-      if (!response.ok || data.active === false || data.expired === true) {
+      if (data.expired === true) {
         await handleTimeExpired();
         return 0;
       }
+      if (response.status === 404 || data.active === false) {
+        intentionalStopRef.current = true;
+        sessionWasActiveRef.current = false;
+        setSessionWasActive(false);
+        stopMinutesPolling();
+        await endBillingSession();
+        await stopAvatar();
+        setBillingMessage("This avatar session has ended. Start a new session to continue.");
+        return null;
+      }
+      if (!response.ok) return null;
 
       const seconds =
         typeof data.remaining_seconds === "number"
@@ -516,7 +503,7 @@ function InteractiveAvatar() {
     } finally {
       billingHeartbeatInFlightRef.current = false;
     }
-  }, [clientToken, handleTimeExpired, queryToken]);
+  }, [clientToken, endBillingSession, handleTimeExpired, queryToken, stopAvatar, stopMinutesPolling]);
 
   const fetchMinutesRemaining = useCallback(
     async () => {
@@ -612,14 +599,15 @@ function InteractiveAvatar() {
         }
       } catch (parseError) {
         console.error("Failed to parse verification response:", parseError);
-        setTokenError("Invalid response from verification server.");
+        setTokenErrorHeading("Avatar Temporarily Unavailable");
+        setTokenError("We couldn't check your avatar access right now. Please try again shortly.");
         return false;
       }
 
       // Check if token is expired
       if (data?.expired === true || data?.is_expired === true || data?.token_expired === true) {
         setTokenError(
-          "Your purchase token has expired. Please use a valid purchase link to access your session."
+          "You have no avatar time remaining. Purchase more time to continue."
         );
         return false;
       }
@@ -632,6 +620,7 @@ function InteractiveAvatar() {
         data?.valid === true;
 
       if (!isSuccess) {
+        if (response.status >= 500) setTokenErrorHeading("Avatar Temporarily Unavailable");
         const message =
           (typeof data?.error === "string" && data.error) ||
           (typeof data?.message === "string" && data.message) ||
@@ -644,6 +633,7 @@ function InteractiveAvatar() {
       return true;
     } catch (error) {
       console.error("Token verification error:", error);
+      setTokenErrorHeading("Avatar Temporarily Unavailable");
       setTokenError(
         "We couldn't verify your token. Please refresh and try again.",
       );
@@ -659,6 +649,7 @@ function InteractiveAvatar() {
       intentionalStopRef.current = false;
       providerDisconnectRef.current = false;
       setBillingMessage(null);
+      setTokenErrorHeading("Access Required");
       setTokenError(null);
       setTimeExpired(false);
       hasExpiredRef.current = false;
@@ -694,6 +685,7 @@ function InteractiveAvatar() {
         // If verify returned false, we already returned above
         // Additional check: if minutes fetch failed, token might be expired
         if (minutes === null) {
+          setTokenErrorHeading("Avatar Temporarily Unavailable");
           setTokenError(
             "Unable to verify your session status. Please refresh and try again."
           );
@@ -715,20 +707,8 @@ function InteractiveAvatar() {
           return;
         }
       }
-      // Suppress LiveKit WebRTC console errors
-      const originalConsoleError = console.error;
-      console.error = (...args) => {
-        const message = args[0]?.toString() || '';
-        if (message.includes('Unknown DataChannel error') ||
-          message.includes('WebRTC') ||
-          message.includes('LiveKit')) {
-          // Suppress these noisy WebRTC errors
-          return;
-        }
-        originalConsoleError.apply(console, args);
-      };
-
       const newToken = await fetchAccessToken();
+      if (!newToken) return;
       const avatar = initAvatar(newToken);
       (avatar as StreamingAvatarCompatType & { __liveAvatarId?: string }).__liveAvatarId = config.avatarName ?? "";
 
@@ -754,8 +734,6 @@ function InteractiveAvatar() {
         setSessionWasActive(false);
         stopMinutesPolling();
         void endBillingSession();
-        // Restore original console.error
-        console.error = originalConsoleError;
       });
       avatar.on(StreamingEvents.STREAM_READY, (event) => {
         console.log(">>>>> Stream ready:", event.detail);
@@ -796,6 +774,8 @@ function InteractiveAvatar() {
       setBillingMessage(null);
       setTimeExpired(false);
       await fetchMinutesRemaining();
+      await heartbeatBillingSession();
+      if (!billingSessionIdRef.current) return;
       startMinutesPolling();
 
       // Mark that we had an active session
@@ -824,7 +804,7 @@ function InteractiveAvatar() {
 
       if (providerMessage.toLowerCase().includes("credit")) {
         setBillingMessage(
-          "The avatar provider is currently unavailable because its LiveAvatar credits are exhausted. Your purchase token was not reset. Please try again later.",
+          "The avatar provider has run out of streaming credits. Your purchased time is still available. Please try again later.",
         );
       } else {
         setBillingMessage(
@@ -1183,7 +1163,7 @@ function InteractiveAvatar() {
                       <div className="text-xl font-semibold text-red-300">!</div>
                       <div>
                         <p className="text-sm font-semibold uppercase tracking-wide text-red-200">
-                          Access Required
+                          {tokenErrorHeading}
                         </p>
                         <p className="text-sm text-red-100/90">{tokenError}</p>
                       </div>
