@@ -15,7 +15,12 @@
  *
  * Server side must mint a LiveAvatar session token first:
  *   POST https://api.liveavatar.com/v1/sessions/token  (X-API-KEY: <key>)
- *   body: { mode: "FULL", avatar_id, context_id?, max_session_duration? }
+ *   body: {
+ *     mode: "FULL",
+ *     avatar_id,
+ *     avatar_persona: { voice_id?, context_id?, language? },
+ *     max_session_duration?
+ *   }
  *   -> { data: { session_id, session_token } }
  * The token returned is what the client passes to `new StreamingAvatar({ token })`.
  */
@@ -385,3 +390,4 @@ export default class StreamingAvatarCompat {
   }
 }
 export { StreamingAvatarCompat };
+
