@@ -91,9 +91,6 @@ export async function POST(request: Request) {
     avatar_id: avatarId,
     max_session_duration: Math.min(duration, remaining, 300),
   };
-  if (typeof body.contextId === "string" && body.contextId.trim()) {
-    payload.context_id = body.contextId.trim();
-  }
 
   try {
     const avatarResponse = await fetch(`${API_BASE}/v1/avatars/${avatarId}`, {
@@ -102,7 +99,9 @@ export async function POST(request: Request) {
     });
     const avatarRaw = await avatarResponse.text();
     let avatarData: {
-      data?: { default_voice_agent_id?: string | null } | null;
+      data?: {
+        default_voice?: { id?: string | null } | null;
+      } | null;
     } = {};
     try {
       avatarData = JSON.parse(avatarRaw);
@@ -117,14 +116,21 @@ export async function POST(request: Request) {
       );
     }
 
-    const agentId = avatarData.data?.default_voice_agent_id;
-    if (!agentId) {
-      return NextResponse.json(
-        { error: "The selected avatar has no default voice agent configured." },
-        { status: 502 },
-      );
-    }
-    payload.voice_agent = { id: agentId };
+    // LiveAvatar's current FULL-mode contract uses `avatar_persona`. The
+    // former `voice_agent` field was removed from the public API and causes a
+    // validation failure even when the avatar itself is valid.
+    const persona: Record<string, string> = {};
+    const voiceId = avatarData.data?.default_voice?.id?.trim();
+    if (voiceId) persona.voice_id = voiceId;
+    const contextId =
+      (typeof body.contextId === "string" ? body.contextId.trim() : "") ||
+      process.env.LIVEAVATAR_CONTEXT_ID?.trim() ||
+      "";
+    if (contextId) persona.context_id = contextId;
+    const language = typeof body.language === "string" ? body.language.trim() : "";
+    if (language) persona.language = language;
+    payload.avatar_persona = persona;
+    payload.interactivity_type = "CONVERSATIONAL";
 
     const tokenResponse = await fetch(`${API_BASE}/v1/sessions/token`, {
       method: "POST",
@@ -206,3 +212,4 @@ export async function POST(request: Request) {
     );
   }
 }
+
